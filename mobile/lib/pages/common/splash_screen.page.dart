@@ -18,6 +18,7 @@ import 'package:immich_mobile/providers/app_life_cycle.provider.dart';
 import 'package:immich_mobile/providers/auth.provider.dart';
 import 'package:immich_mobile/providers/background_sync.provider.dart';
 import 'package:immich_mobile/providers/backup/backup.provider.dart';
+import 'package:immich_mobile/providers/infrastructure/offline_image.provider.dart';
 import 'package:immich_mobile/providers/server_info.provider.dart';
 import 'package:immich_mobile/providers/view_intent/view_intent_handler.provider.dart';
 import 'package:immich_mobile/providers/websocket.provider.dart';
@@ -313,6 +314,8 @@ class SplashScreenPageState extends ConsumerState<SplashScreenPage> {
       final wsProvider = ref.read(websocketProvider.notifier);
       final backgroundManager = ref.read(backgroundSyncProvider);
       final backupNotifier = ref.read(backupProvider.notifier);
+      // Read now: the splash page is disposed before the sync below finishes.
+      final offlineImages = ref.read(offlineImageServiceProvider);
       final lifeCycle = ref.read(appStateProvider.notifier);
       final viewIntentHandler = ref.read(viewIntentHandlerProvider);
       final authNotifier = ref.read(authProvider.notifier);
@@ -350,6 +353,7 @@ class SplashScreenPageState extends ConsumerState<SplashScreenPage> {
                   await viewIntentHandler.flushDeferredViewIntent();
 
                   if (syncSuccess) {
+                    unawaited(offlineImages.downloadAll(SettingsRepository.instance.appConfig.image.offlineMode));
                     await Future.wait([
                       backgroundManager.hashAssets().then((_) {
                         unawaited(_resumeBackup(backupNotifier, lifeCycle));
