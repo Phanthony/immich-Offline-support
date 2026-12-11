@@ -100,6 +100,14 @@ jobs:
           mise //mobile:install:ci
           mise //mobile:codegen
 
+      - name: Raise Gradle memory
+        if: steps.upstream.outputs.skip != 'true'
+        # Immich's 4 GB heap runs out on GitHub's runners (they build on bigger machines). The user-level
+        # file overrides mobile/android/gradle.properties without touching it, so merges never conflict.
+        run: |
+          mkdir -p ~/.gradle
+          echo "org.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=1g -XX:+HeapDumpOnOutOfMemoryError" >> ~/.gradle/gradle.properties
+
       - name: Build APK
         if: steps.upstream.outputs.skip != 'true'
         working-directory: ./mobile
