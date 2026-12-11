@@ -1,0 +1,124 @@
+# Personal build: keeps the `personal` branch = latest Immich release + offline image store,
+# then builds a signed APK and publishes it as a GitHub release for Obtainium.
+#
+# Runs daily. On a merge conflict the run fails (GitHub emails you): merge the release into
+# `personal` locally, resolve, push, then re-run this workflow.
+#
+# Secrets: SYNC_TOKEN (fine-grained PAT: Contents + Workflows read/write on this repo),
+#          KEY_JKS (base64 of the keystore), ALIAS, ANDROID_KEY_PASSWORD, ANDROID_STORE_PASSWORD.
+name: Personal release
+
+on:
+  schedule:
+    - cron: '0 6 * * *' # daily, 06:00 UTC
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Immich release tag to build (empty = latest)'
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: personal-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Find the Immich release
+        id: upstream
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+          else
+            tag=$(gh release view --repo immich-app/immich --json tagName --jq .tagName)
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release=$tag-offline" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag-offline" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Already built $tag-offline, nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.upstream.outputs.skip != 'true'
+        with:
+          ref: personal
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }} # GITHUB_TOKEN can't push commits that touch .github/workflows
+
+      - name: Merge the release into personal
+        if: steps.upstream.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git fetch --no-tags https://github.com/immich-app/immich.git "refs/tags/$TAG:refs/tags/$TAG"
+          if ! git merge --no-edit "$TAG"; then
+            git diff --name-only --diff-filter=U | sed 's/^/::error::Conflict: /'
+            git merge --abort
+            echo "::error::Merging $TAG into personal conflicts. Locally: git fetch upstream --tags && git merge $TAG, resolve, push, then re-run."
+            exit 1
+          fi
+          git push origin HEAD:personal
+
+      - name: Setup Mise
+        if: steps.upstream.outputs.skip != 'true'
+        uses: immich-app/devtools/actions/use-mise@e92a4508ccceb1df90266909c3d6a11346af1ca3 # use-mise-action-v3.2.5
+        with:
+          github_token: ${{ github.token }}
+          working_directory: ./mobile
+
+      - name: Setup Android SDK
+        if: steps.upstream.outputs.skip != 'true'
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: ''
+
+      - name: Create the keystore
+        if: steps.upstream.outputs.skip != 'true'
+        env:
+          KEY_JKS: ${{ secrets.KEY_JKS }}
+        run: printf "%s" "$KEY_JKS" | base64 -d > mobile/android/key.jks
+
+      - name: Install dependencies and codegen
+        if: steps.upstream.outputs.skip != 'true'
+        run: |
+          mise //mobile:install:ci
+          mise //mobile:codegen
+
+      - name: Build APK
+        if: steps.upstream.outputs.skip != 'true'
+        working-directory: ./mobile
+        env:
+          ALIAS: ${{ secrets.ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+        run: flutter build apk --release
+
+      - name: Publish release
+        if: steps.upstream.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.upstream.outputs.tag }}
+          RELEASE: ${{ steps.upstream.outputs.release }}
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }} # the tag points at a commit with workflow changes
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo immich-app/immich --json name,body > upstream.json
+          jq -r .body upstream.json > notes.md
+          cp mobile/build/app/outputs/flutter-apk/app-release.apk "immich-$RELEASE.apk"
+          gh release create "$RELEASE" "immich-$RELEASE.apk" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$(git rev-parse HEAD)" \
+            --title "$(jq -r .name upstream.json) (offline)" \
+            --notes-file notes.md
