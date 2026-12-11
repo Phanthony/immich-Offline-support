@@ -29,6 +29,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
+      # Immich's lockfiles don't always record a linux-x64 checksum for every tool (e.g. Flutter in
+      # v3.4.2); without this, locked installs refuse them. Versions are still pinned by the lockfile.
+      MISE_LOCKED_REQUIRE_CHECKSUM: 'false'
     steps:
       - name: Find the Immich release
         id: upstream
