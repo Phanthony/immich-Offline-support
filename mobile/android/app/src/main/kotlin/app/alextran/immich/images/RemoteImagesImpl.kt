@@ -95,6 +95,7 @@ class RemoteImagesImpl(context: Context) : RemoteImageApi {
 
   init {
     ImageFetcherManager.initialize(context)
+    OfflineImageStore.initialize(context)
   }
 
   companion object {
@@ -103,6 +104,9 @@ class RemoteImagesImpl(context: Context) : RemoteImageApi {
     // Shared, process-lifetime pool: RemoteImagesImpl is re-created per FlutterEngine, so a
     // per-instance pool would leak threads across engine restarts.
     private val decodeExecutor = Executors.newFixedThreadPool(2)
+
+    // Offline store disk reads/writes; kept off the platform thread pigeon calls arrive on.
+    private val ioExecutor = Executors.newFixedThreadPool(4)
   }
 
   override fun requestImage(
@@ -116,14 +120,11 @@ class RemoteImagesImpl(context: Context) : RemoteImageApi {
     val signal = CancellationSignal()
     requestMap[requestId] = RemoteRequest(signal)
 
-    ImageFetcherManager.fetch(
-      url,
-      signal,
-      onSuccess = { buffer, contentType ->
+    val handle: (NativeByteBuffer, String?) -> Unit = handle@{ buffer, contentType ->
         if (signal.isCanceled) {
           requestMap.remove(requestId)
           buffer.free()
-          return@fetch callback(CANCELLED)
+          return@handle callback(CANCELLED)
         }
 
         // Neither Android nor Flutter can decode JPEG XL, or AVIF before Android 12, so this applies to
@@ -142,7 +143,7 @@ class RemoteImagesImpl(context: Context) : RemoteImageApi {
               }
             )
           }
-          return@fetch
+          return@handle
         }
 
         // Decode natively when the caller wants pixels: Flutter's fallback decoder copies
@@ -200,7 +201,7 @@ class RemoteImagesImpl(context: Context) : RemoteImageApi {
               )
             }
           }
-          return@fetch
+          return@handle
         }
 
         requestMap.remove(requestId)
@@ -212,13 +213,89 @@ class RemoteImagesImpl(context: Context) : RemoteImageApi {
             )
           )
         )
-      },
-      onFailure = { e ->
-        requestMap.remove(requestId)
-        val result = if (signal.isCanceled) CANCELLED else Result.failure(e)
-        callback(result)
+    }
+
+    val offlineFile = OfflineImageStore.fileFor(url)
+    val fetchRemote = {
+      ImageFetcherManager.fetch(
+        url,
+        signal,
+        onSuccess = { buffer, contentType ->
+          if (offlineFile != null && OfflineImageStore.shouldStore(offlineFile)) {
+            // Loaded because the user is looking at it: scores as used now.
+            OfflineImageStore.write(offlineFile, buffer, contentType, System.currentTimeMillis())
+          }
+          handle(buffer, contentType)
+        },
+        onFailure = { e ->
+          requestMap.remove(requestId)
+          val result = if (signal.isCanceled) CANCELLED else Result.failure(e)
+          callback(result)
+        }
+      )
+    }
+
+    if (offlineFile == null) return fetchRemote()
+    // A stored copy is the same file the server would send, so use it even when online.
+    ioExecutor.execute {
+      val stored = OfflineImageStore.read(offlineFile)
+      if (stored == null) return@execute fetchRemote()
+      handle(stored.first, stored.second)
+      // Opening a photo in the viewer (not scrolling past its grid tile) counts as using it.
+      if (offlineFile.parentFile?.name == "preview") OfflineImageStore.touch(offlineFile)
+    }
+  }
+
+  override fun setOfflineMode(mode: Long) = OfflineImageStore.setMode(mode.toInt())
+
+  override fun setOfflineLimit(bytes: Long) {
+    ioExecutor.execute { OfflineImageStore.setLimit(bytes) }
+  }
+
+  override fun prefetchOffline(url: String, score: Long, callback: (Result<Boolean>) -> Unit) {
+    val file = OfflineImageStore.fileFor(url) ?: return callback(Result.success(false))
+    ioExecutor.execute {
+      if (file.isFile) return@execute callback(Result.success(true))
+      // Checked before fetching so a full store doesn't download the whole library just to discard it.
+      if (!OfflineImageStore.canStore(score)) {
+        val reason = if (OfflineImageStore.phoneHasRoom(1024 * 1024)) "LIMIT_REACHED" else "LOW_STORAGE"
+        return@execute callback(Result.failure(IOException(reason)))
       }
-    )
+      ImageFetcherManager.fetch(
+        url,
+        CancellationSignal(),
+        onSuccess = { buffer, contentType ->
+          val result = OfflineImageStore.write(file, buffer, contentType, score)
+          val size = buffer.offset.toLong()
+          buffer.free()
+          callback(
+            when (result) {
+              OfflineImageStore.WriteResult.NO_ROOM -> Result.failure(
+                IOException(if (OfflineImageStore.phoneHasRoom(size)) "LIMIT_REACHED" else "LOW_STORAGE")
+              )
+              else -> Result.success(result == OfflineImageStore.WriteResult.STORED)
+            }
+          )
+        },
+        onFailure = { e -> callback(Result.failure(e)) }
+      )
+    }
+  }
+
+  override fun offlineStoreSize(callback: (Result<Long>) -> Unit) {
+    ioExecutor.execute { callback(runCatching { OfflineImageStore.sizeBytes() }) }
+  }
+
+  override fun offlineCapacity(callback: (Result<Long>) -> Unit) {
+    ioExecutor.execute { callback(runCatching { OfflineImageStore.capacityBytes() }) }
+  }
+
+  override fun clearOfflineStore(callback: (Result<Long>) -> Unit) {
+    ioExecutor.execute { callback(runCatching { OfflineImageStore.clear() }) }
+  }
+
+  override fun pruneOfflineStore(keepAssetIds: List<String>, callback: (Result<Long>) -> Unit) {
+    ioExecutor.execute { callback(runCatching { OfflineImageStore.prune(keepAssetIds.toHashSet()) }) }
   }
 
   override fun cancelRequest(requestId: Long) {

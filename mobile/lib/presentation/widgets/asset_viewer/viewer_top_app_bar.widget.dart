@@ -16,6 +16,7 @@ import 'package:immich_mobile/providers/infrastructure/asset_viewer/asset.provid
 import 'package:immich_mobile/providers/infrastructure/current_album.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/readonly_mode.provider.dart';
 import 'package:immich_mobile/providers/routes.provider.dart';
+import 'package:immich_mobile/providers/websocket.provider.dart';
 import 'package:immich_mobile/routing/router.dart';
 import 'package:immich_mobile/utils/timezone.dart';
 import 'package:immich_ui/immich_ui.dart';
@@ -160,11 +161,28 @@ class _AssetInfoTitle extends ConsumerWidget {
     final dateFormatted = dateTime.formatDate();
     final timeFormatted = dateTime.formatTime(alwaysUse24HourFormat: alwaysUse24HourFormat);
 
+    // ponytail: websocket state stands in for "server reachable"; it drops within seconds of losing the server.
+    final isOffline = !asset.hasLocal && !ref.watch(websocketProvider.select((s) => s.isConnected));
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         Text(dateFormatted, style: context.textTheme.labelLarge?.copyWith(color: Colors.white)),
         Text(timeFormatted, style: context.textTheme.labelMedium?.copyWith(color: Colors.white70)),
+        if (isOffline)
+          Container(
+            margin: const EdgeInsets.only(top: 2),
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+            decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(8)),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.cloud_off_rounded, size: 12, color: Colors.white70),
+                const SizedBox(width: 4),
+                Text('Offline copy', style: context.textTheme.labelSmall?.copyWith(color: Colors.white70)),
+              ],
+            ),
+          ),
       ],
     );
   }

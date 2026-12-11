@@ -17,6 +17,8 @@ enum SettingsKey<T> {
   // Image
   imagePreferRemote<bool>(),
   imageLoadOriginal<bool>(),
+  imageOfflineMode<int>(),
+  imageOfflineLimitGb<int>(),
 
   // Viewer
   viewerLoopVideo<bool>(),
