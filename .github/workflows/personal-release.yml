@@ -1,8 +1,8 @@
 # Personal build: keeps the `personal` branch = latest Immich release + offline image store,
 # then builds a signed APK and publishes it as a GitHub release for Obtainium.
 #
-# Runs daily. On a merge conflict the run fails (GitHub emails you): merge the release into
-# `personal` locally, resolve, push, then re-run this workflow.
+# Runs daily. On a conflict the run fails (GitHub emails you) and the log prints the command to
+# replay the commits locally: resolve, force-push `personal`, then re-run this workflow.
 #
 # Secrets: SYNC_TOKEN (fine-grained PAT: Contents + Workflows read/write on this repo),
 #          KEY_JKS (base64 of the keystore), ALIAS, ANDROID_KEY_PASSWORD, ANDROID_STORE_PASSWORD.
@@ -58,22 +58,26 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.SYNC_TOKEN }} # GITHUB_TOKEN can't push commits that touch .github/workflows
 
-      - name: Merge the release into personal
+      - name: Replay the personal commits on top of the release
         if: steps.upstream.outputs.skip != 'true'
         env:
           TAG: ${{ steps.upstream.outputs.tag }}
+        # Not a merge: Immich cuts patch releases from side branches, so two release tags conflict with
+        # each other in files this fork never touched. Replaying only our commits avoids that.
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
-          git fetch --no-tags https://github.com/immich-app/immich.git "refs/tags/$TAG:refs/tags/$TAG"
-          if ! git merge --no-edit "$TAG"; then
+          git fetch --tags https://github.com/immich-app/immich.git
+          base=$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-offline')
+          echo "Moving personal from $base to $TAG"
+          if ! git rebase --onto "$TAG" "$base"; then
             git diff --name-only --diff-filter=U | sed 's/^/::error::Conflict: /'
-            git merge --abort
-            echo "::error::Merging $TAG into personal conflicts. Locally: git fetch upstream --tags && git merge $TAG, resolve, push, then re-run."
+            git rebase --abort
+            echo "::error::Your commits conflict with $TAG. Locally: git rebase --onto $TAG $base, resolve, git push --force-with-lease, then re-run."
             exit 1
           fi
-          git push origin HEAD:personal
+          git push --force-with-lease origin HEAD:personal
 
       - name: Setup Mise
         if: steps.upstream.outputs.skip != 'true'
